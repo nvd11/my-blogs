@@ -1,5 +1,7 @@
 # ArgoCD ignoreDifferences 详解：用 Redis 密码管理讲透 GitOps 差异豁免
 
+> 注：文中涉及的用户名 / 密码 / 会话令牌均已脱敏为占位符，示例不可直接用于生产。
+
 ## 背景：GitOps 的经典矛盾
 
 用 ArgoCD 管 Redis 之后，遇到一个绕不开的问题：**密码放哪？**
@@ -10,7 +12,7 @@ GitOps 的核心是"Git 是唯一真理之源，集群状态永远收敛到 Git 
 
 - **明文写 Git**：最简单，但密码进了 Git 历史，删都删不干净
 - **Sealed Secrets / Vault**：安全，但要为一个密码装一个 controller，杀鸡用牛刀
-- **占位符 + 集群注入**：Git 里写 `CHANGE_ME`，部署后 kubectl 改成真密码——**但 ArgoCD 的 selfHeal 会把手动改的密码拉回占位符！**
+- **占位符 + 集群注入**：Git 里写 `PLACEHOLDER`，部署后 kubectl 改成真密码——**但 ArgoCD 的 selfHeal 会把手动改的密码拉回占位符！**
 
 第三条路的问题就是这篇博客的主角：`ignoreDifferences`。它让"Git 占位符 + 集群真密码"这个模式能活下来。
 
@@ -86,11 +88,11 @@ RFC 6901 的路径语法，用 `/` 表示层级。以 Secret 对象为例：
 配置里 ignore 的是 `/data`，但我们的 manifest 里写的是 `stringData`——**为什么对不上？** 因为这是同一个字段的两种形态：
 
 ```
-GitHub 里:   stringData: {redis-password: CHANGE_ME}    ← 明文，方便人写
+GitHub 里:   stringData: {redis-password: PLACEHOLDER}    ← 明文，方便人写
                   │ ArgoCD apply 到集群
 API server:  把 stringData 合并编码进 data（base64）    ← 转换
                   │ 存储
-etcd 里:     data: {redis-password: base64(CHANGE_ME)}  ← 只有 data
+etcd 里:     data: {redis-password: base64(PLACEHOLDER)}  ← 只有 data
                   │ kubectl get
 你看到:      data: {redis-password: "..."}              ← 永远没有 stringData
 ```
@@ -104,8 +106,8 @@ etcd 里:     data: {redis-password: base64(CHANGE_ME)}  ← 只有 data
 **ArgoCD 对比的是 data**——它把 Git 声明的 stringData 规范化成 data 形态再和集群实际比：
 
 ```
-Git 规范化后:  data.redis-password = base64(CHANGE_ME)   ← 假值
-集群实际:      data.redis-password = base64(REDACTED)    ← 真值
+Git 规范化后:  data.redis-password = base64(PLACEHOLDER)   ← 假值
+集群实际:      data.redis-password = base64(<REDACTED>)    ← 真值
 差异发生在:    /data/redis-password
 ```
 
@@ -118,13 +120,13 @@ Git 规范化后:  data.redis-password = base64(CHANGE_ME)   ← 假值
 ```mermaid
 graph TD
     subgraph GIT1["Git 仓库1: nvd11/redis-deployment"]
-        M["k8s/redis.yaml<br/>stringData 占位符 CHANGE_ME"]
+        M["k8s/redis.yaml<br/>stringData 占位符 PLACEHOLDER"]
     end
     subgraph GIT2["Git 仓库2: nvd11/my-argocd-manifests"]
         A["argocd-apps/redis-app.yaml<br/>ignoreDifferences /data"]
     end
     subgraph CLUSTER["tencent-dp1-cluster 集群"]
-        S["Secret 对象<br/>data = base64(REDACTED)"]
+        S["Secret 对象<br/>data = base64(<REDACTED>)"]
         R["redis pod<br/>env 注入密码"]
     end
     M -->|"ArgoCD 渲染部署"| S
@@ -134,23 +136,23 @@ graph TD
 
 | 位置 | 配置 | 角色 |
 |------|------|------|
-| `redis-deployment/k8s/redis.yaml` | `stringData: redis-password: CHANGE_ME` | 声明 Secret 结构（key + 占位符） |
+| `redis-deployment/k8s/redis.yaml` | `stringData: redis-password: PLACEHOLDER` | 声明 Secret 结构（key + 占位符） |
 | `my-argocd-manifests/argocd-apps/redis-app.yaml` | `ignoreDifferences: /data` | 告诉 ArgoCD 别管 data 差异 |
-| 集群 etcd | `data: base64(REDACTED)` | 真实密码（kubectl patch 注入） |
+| 集群 etcd | `data: base64(<REDACTED>)` | 真实密码（kubectl patch 注入） |
 
 三个地方缺一不可：
 
 - **没有 manifest 的 stringData**：Secret 结构没人定义，ArgoCD 部署不了
 - **没有 ignoreDifferences**：改完密码被 selfHeal 拉回占位符，前功尽弃
-- **没有集群注入**：密码永远是 CHANGE_ME，等于没密码
+- **没有集群注入**：密码永远是 PLACEHOLDER，等于没密码
 
 ## 五、完整流程：从部署到换密码
 
 ### 首次部署
 
 ```
-1. Git 里 k8s/redis.yaml 定义 stringData: CHANGE_ME
-2. ArgoCD 同步 → API server 转成 data: base64(CHANGE_ME) → Secret 创建
+1. Git 里 k8s/redis.yaml 定义 stringData: PLACEHOLDER
+2. ArgoCD 同步 → API server 转成 data: base64(PLACEHOLDER) → Secret 创建
 3. redis pod 启动，env 从 Secret 注入密码（此时是占位符）
 ```
 
@@ -173,12 +175,12 @@ kubectl -n redis rollout restart deploy/redis
 
 ```
 改完密码后 ArgoCD 下一轮对比:
-  Git 声明:   data.redis-password = base64(CHANGE_ME)
-  集群实际:   data.redis-password = base64(REDACTED)
+  Git 声明:   data.redis-password = base64(PLACEHOLDER)
+  集群实际:   data.redis-password = base64(<REDACTED>)
   → 差异在 /data → ignoreDifferences 豁免 → 视为一致 → selfHeal 不动
 ```
 
-没有 ignoreDifferences 的话，这里就是 OutOfSync + selfHeal 把密码拉回 CHANGE_ME。
+没有 ignoreDifferences 的话，这里就是 OutOfSync + selfHeal 把密码拉回 PLACEHOLDER。
 
 ### 换密码流程（以后）
 

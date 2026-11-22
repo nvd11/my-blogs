@@ -1,5 +1,7 @@
 # 实战：用 Lua 手写 Kong 安全鉴权插件并通过 ArgoCD GitOps 零编译部署到 DbGate 服务
 
+> 注：文中涉及的用户名 / 密码 / 会话令牌均已脱敏为占位符，示例不可直接用于生产。
+
 在跨云和混合云架构中，暴露在公网或内网边界的管理控制台（如数据库 Web 客户端 DbGate）如果缺乏原生身份认证，极易成为安全攻击面。开源版 Kong Gateway（KIC）虽然拥有强大的插件生态，但在面对某些特殊的业务流转、轻量鉴权或单页应用（SPA）特有时，自己手写一个轻量且高性能的 Lua 插件往往是最干净、最自由的选择。
 
 本文将以我们在混合云 Kubernetes（K3s）集群中为 DbGate 部署自定义 Basic-Auth 鉴权网关的实战为例，完整记录从 **Lua 插件底层逐行编写**、**单页应用（SPA）鉴权头碰撞与 Cookie 会话穿透踩坑修复**，到 **纯 GitOps（ArgoCD）免 Docker 编译声明式挂载上线** 的全流程。
@@ -91,7 +93,7 @@ local CustomAuth = {
 }
 
 -- 定义内部信任的 Session 校验令牌
-local AUTH_TOKEN = "SESSION_TOKEN"
+local AUTH_TOKEN = "<SESSION_TOKEN>"
 
 function CustomAuth:access(conf)
   -- 2. 优先检查浏览器是否已持有有效的 Session Cookie
@@ -190,7 +192,7 @@ metadata:
 plugin: custom-auth  # 对应 schema.lua 中定义的插件名字
 config:
   username: "jason"
-  password: "REDACTED"
+  password: "<REDACTED>"
 ```
 
 ### 3.3 第二步：在 Kong Helm 中声明加载此插件
@@ -232,11 +234,11 @@ Kong 启动时便会自动扫描并加载该 Lua 模块。
 
 1. **第一次弹窗（正常）**：
    - 浏览器打开 `http://gw.jpgcp.cloud/dbgate/`，Kong 拦截并返回 401 + `WWW-Authenticate`；
-   - 用户在弹窗中输入 `jason / REDACTED`，浏览器发送带 Basic Auth 的请求，Kong 验证通过，成功返回 HTML 页面。
+   - 用户在弹窗中输入 `jason / <REDACTED>`，浏览器发送带 Basic Auth 的请求，Kong 验证通过，成功返回 HTML 页面。
 2. **第二次弹窗的元凶（协议头踩踏）**：
    - DbGate 是基于 Svelte/React 构建的单页富应用（SPA）。页面渲染完成后，前端 JS 会自动向后台发起 API 调用（如 `POST /dbgate/server-connections/ping`）以维护数据库状态；
    - **DbGate 框架自身也使用 HTTP `Authorization` 头传递内部会话 Token**；
-   - 当前端 JS 发送自己的 `Authorization: <internal_token>` 时，旧版 Kong 插件捕获到该请求，发现其内容不是 `Basic jason:REDACTED`，**误判定为“密码错误”，再次返回 401**；
+   - 当前端 JS 发送自己的 `Authorization: <internal_token>` 时，旧版 Kong 插件捕获到该请求，发现其内容不是 `Basic jason:<REDACTED>`，**误判定为“密码错误”，再次返回 401**；
    - 浏览器接收到后台 API 返回的 401 信号，误以为用户刚才提交的密码失效，**因此强制弹出第二次登录窗口**！
 
 ### 4.2 终极解决方案：Cookie 优先白名单机制
@@ -275,11 +277,11 @@ HTTP/1.1 401 Unauthorized
 
 ### 5.3 场景三：正确凭据登录与 Cookie 会话保持
 ```bash
-$ curl -s -i -u jason:REDACTED "http://gw.jpgcp.cloud/dbgate/"
+$ curl -s -i -u jason:<REDACTED> "http://gw.jpgcp.cloud/dbgate/"
 
 HTTP/1.1 200 OK
 Via: kong/3.6.1
-Set-Cookie: dbgate_session=SESSION_TOKEN; Path=/; HttpOnly; SameSite=Lax
+Set-Cookie: dbgate_session=<SESSION_TOKEN>; Path=/; HttpOnly; SameSite=Lax
 Content-Type: text/html; charset=utf-8
 
 <!DOCTYPE html>
